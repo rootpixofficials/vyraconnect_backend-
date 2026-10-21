@@ -9,6 +9,8 @@ import reportRoutes from './routes/report.routes';
 import qrRoutes from './routes/qr.routes';
 import batchRoutes from './routes/batch.routes';
 import scanRoutes from './routes/scan.routes';
+import authRoutes from './routes/auth.routes';
+import profileRoutes from './routes/profile.routes';
 
 dotenv.config();
 
@@ -34,6 +36,9 @@ app.use('/api/admin/reports', reportRoutes);
 app.use('/api/admin/qr', qrRoutes);
 app.use('/api/admin/qr-batches', batchRoutes);
 app.use('/api/scan', scanRoutes);
+app.use('/api/auth', authRoutes);
+app.use('/api/customer/profile', profileRoutes);
+app.use('/api/profile', profileRoutes);
 
 // Dashboard Stats Route
 app.get('/api/admin/dashboard', async (req, res) => {
