@@ -11,6 +11,8 @@ import batchRoutes from './routes/batch.routes';
 import scanRoutes from './routes/scan.routes';
 import authRoutes from './routes/auth.routes';
 import profileRoutes from './routes/profile.routes';
+import userRoutes from './routes/user.routes';
+import { registerCustomer, loginFlexible } from './controllers/auth.controller';
 
 dotenv.config();
 
@@ -29,16 +31,31 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// Admin Routes
 app.use('/api/admin/customers', customerRoutes);
 app.use('/api/admin/vehicles', vehicleRoutes);
 app.use('/api/admin/emergency', emergencyRoutes);
 app.use('/api/admin/reports', reportRoutes);
 app.use('/api/admin/qr', qrRoutes);
 app.use('/api/admin/qr-batches', batchRoutes);
+
+// Public Scanner Route
 app.use('/api/scan', scanRoutes);
+
+// Authentication & Session Routes
 app.use('/api/auth', authRoutes);
+
+// User & Customer Profile Routes (handles GET /api/user/:userId, /api/users/:userId, /api/customer/:id)
+app.use('/api/user', userRoutes);
+app.use('/api/users', userRoutes);
+app.use('/api/customer', userRoutes);
+app.use('/api/customers', userRoutes);
 app.use('/api/customer/profile', profileRoutes);
 app.use('/api/profile', profileRoutes);
+
+// Direct Top-Level Login & Register Aliases
+app.post('/api/register', registerCustomer);
+app.post('/api/login', loginFlexible);
 
 // Dashboard Stats Route
 app.get('/api/admin/dashboard', async (req, res) => {
