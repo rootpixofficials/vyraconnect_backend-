@@ -22,9 +22,16 @@ export const generateSingleQr = async (req: Request, res: Response) => {
 
 export const getQrList = async (req: Request, res: Response) => {
   try {
+    const { batchId } = req.query;
+    const where: any = {};
+    if (batchId && batchId !== 'ALL') {
+      where.batch_id = String(batchId);
+    }
+
+    // Return all QR codes in strict ascending order by qr_serial without arbitrary truncation limits
     const qrs = await prisma.qrCode.findMany({
-      orderBy: { generated_at: 'desc' },
-      take: 200 
+      where,
+      orderBy: { qr_serial: 'asc' }
     });
     return res.status(200).json({ qrs });
   } catch (error: any) {
@@ -143,3 +150,4 @@ export const getQrScanLogs = async (req: Request, res: Response) => {
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
+

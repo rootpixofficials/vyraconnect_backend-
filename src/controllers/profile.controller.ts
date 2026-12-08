@@ -1,39 +1,23 @@
 import { Request, Response } from 'express';
-import jwt from 'jsonwebtoken';
 import prisma from '../lib/prisma';
-import { normalizeMobile } from './auth.controller';
+import { normalizeMobile, isValidIndianMobile } from './auth.controller';
 
 /**
- * Extracts customer id or mobile from request (params, query, body, or Bearer JWT)
+ * The customer this request may act on: a customer only ever gets their own
+ * record (a different :id is refused); staff may name any customer by id or mobile.
  */
-function extractCustomerIdentifier(req: Request): { id?: string; mobile?: string } {
-  // 1. Check path params
-  if (req.params.id && req.params.id !== 'undefined') {
-    return { id: req.params.id };
+function resolveTarget(req: Request): { id?: string; mobile?: string; forbidden?: boolean } {
+  const auth = req.auth;
+  if (!auth) return {};
+  const pathId = req.params.id && req.params.id !== 'undefined' ? String(req.params.id) : '';
+  if (auth.kind === 'customer') {
+    if (pathId && pathId !== auth.customerId) return { forbidden: true };
+    return { id: auth.customerId };
   }
-
-  // 2. Check query params
+  if (pathId) return { id: pathId };
   if (req.query.id) return { id: String(req.query.id) };
   if (req.query.mobile) return { mobile: normalizeMobile(String(req.query.mobile)) };
-
-  // 3. Check body
-  if (req.body.id || req.body.customerId) return { id: req.body.id || req.body.customerId };
-  if (req.body.mobile) return { mobile: normalizeMobile(req.body.mobile) };
-
-  // 4. Check Bearer token in Authorization header
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const token = authHeader.split(' ')[1];
-      const jwtSecret = process.env.JWT_SECRET || 'vyra_super_secure_jwt_token_2026';
-      const decoded: any = jwt.verify(token, jwtSecret);
-      if (decoded.id) return { id: decoded.id };
-      if (decoded.mobile) return { mobile: normalizeMobile(decoded.mobile) };
-    } catch {
-      // Ignore token decode failure and proceed to validation
-    }
-  }
-
+  if (req.body?.id || req.body?.customerId) return { id: String(req.body.id || req.body.customerId) };
   return {};
 }
 
@@ -43,10 +27,12 @@ function extractCustomerIdentifier(req: Request): { id?: string; mobile?: string
  */
 export const getProfile = async (req: Request, res: Response) => {
   try {
-    const { id, mobile } = extractCustomerIdentifier(req);
-
+    const { id, mobile, forbidden } = resolveTarget(req);
+    if (forbidden) {
+      return res.status(403).json({ error: 'You can only access your own profile' });
+    }
     if (!id && !mobile) {
-      return res.status(400).json({ error: 'Customer ID, mobile number, or valid authorization token is required' });
+      return res.status(400).json({ error: 'Customer ID or mobile number is required' });
     }
 
     const whereClause: any = {};
@@ -94,7 +80,7 @@ export const getProfile = async (req: Request, res: Response) => {
     });
 
     if (!customer) {
-      return res.status(404).json({ error: 'Customer profile not found' });
+      return res.status(404).json({ error: 'Customer profile not found', reason: 'NOT_REGISTERED' });
     }
 
     return res.status(200).json({
@@ -103,7 +89,7 @@ export const getProfile = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Get profile error:', error);
-    return res.status(500).json({ error: 'Failed to retrieve profile', details: error.message });
+    return res.status(500).json({ error: 'Failed to retrieve profile' });
   }
 };
 
@@ -113,10 +99,12 @@ export const getProfile = async (req: Request, res: Response) => {
  */
 export const updateProfile = async (req: Request, res: Response) => {
   try {
-    const { id, mobile } = extractCustomerIdentifier(req);
-
+    const { id, mobile, forbidden } = resolveTarget(req);
+    if (forbidden) {
+      return res.status(403).json({ error: 'You can only access your own profile' });
+    }
     if (!id && !mobile) {
-      return res.status(400).json({ error: 'Customer ID, mobile number, or valid authorization token is required' });
+      return res.status(400).json({ error: 'Customer ID or mobile number is required' });
     }
 
     const whereClause: any = {};
@@ -150,22 +138,36 @@ export const updateProfile = async (req: Request, res: Response) => {
       emergencyRelationship
     } = req.body;
 
+    const isAdmin = req.auth?.kind === 'admin';
+    const text = (v: unknown, max: number) => (v === null ? null : String(v).trim().slice(0, max) || null);
+
     const updateData: any = {};
     if (full_name !== undefined || name !== undefined) {
-      updateData.full_name = full_name || name;
+      const newName = String(full_name || name || '').trim();
+      if (newName.length < 3) return res.status(400).json({ error: 'Full name must be at least 3 letters' });
+      updateData.full_name = newName.slice(0, 100);
     }
-    if (email !== undefined) updateData.email = email;
-    if (profile_image !== undefined) updateData.profile_image = profile_image;
-    if (address !== undefined) updateData.address = address;
-    if (city !== undefined) updateData.city = city;
-    if (state !== undefined) updateData.state = state;
-    if (pincode !== undefined) updateData.pincode = pincode;
-    if (status !== undefined) updateData.status = status;
+    if (email !== undefined) {
+      const e = text(email, 150);
+      if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return res.status(400).json({ error: 'Please enter a valid email address' });
+      updateData.email = e;
+    }
+    if (pincode !== undefined) {
+      const pin = text(pincode, 6);
+      if (pin && !/^[1-9]\d{5}$/.test(pin)) return res.status(400).json({ error: 'Please enter a valid 6-digit PIN code' });
+      updateData.pincode = pin;
+    }
+    if (profile_image !== undefined) updateData.profile_image = text(profile_image, 500);
+    if (address !== undefined) updateData.address = text(address, 300);
+    if (city !== undefined) updateData.city = text(city, 80);
+    if (state !== undefined) updateData.state = text(state, 80);
 
-    // Check if updating mobile number
-    const targetNewMobile = new_mobile || (bodyMobile && bodyMobile !== existingCustomer.mobile ? bodyMobile : null);
+    // Staff only: account status and the login mobile number.
+    if (isAdmin && status !== undefined) updateData.status = String(status);
+    const targetNewMobile = isAdmin ? (new_mobile || (bodyMobile && normalizeMobile(bodyMobile) !== existingCustomer.mobile ? bodyMobile : null)) : null;
     if (targetNewMobile) {
       const normalizedNew = normalizeMobile(targetNewMobile);
+      if (!isValidIndianMobile(normalizedNew)) return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number' });
       const duplicate = await prisma.customer.findUnique({ where: { mobile: normalizedNew } });
       if (duplicate && duplicate.id !== existingCustomer.id) {
         return res.status(409).json({ error: 'A customer with this new mobile number already exists' });
@@ -173,17 +175,20 @@ export const updateProfile = async (req: Request, res: Response) => {
       updateData.mobile = normalizedNew;
     }
 
+    const eName = emergencyName || emergency_contact?.name ? String(emergencyName || emergency_contact?.name).trim().slice(0, 100) : '';
+    const eMobile = emergencyMobile || emergency_contact?.mobile;
+    const eRel = String(emergencyRelationship || emergency_contact?.relationship || 'Emergency Contact').trim().slice(0, 40);
+    if (eName && eMobile && !isValidIndianMobile(normalizeMobile(eMobile))) {
+      return res.status(400).json({ error: 'Please enter a valid 10-digit emergency contact number' });
+    }
+
     // 1. Update Customer Record
-    const updatedCustomer = await prisma.customer.update({
+    await prisma.customer.update({
       where: { id: existingCustomer.id },
       data: updateData
     });
 
     // 2. Update or Create Emergency Contact if provided
-    const eName = emergencyName || emergency_contact?.name;
-    const eMobile = emergencyMobile || emergency_contact?.mobile;
-    const eRel = emergencyRelationship || emergency_contact?.relationship || 'Emergency Contact';
-
     if (eName && eMobile) {
       const primaryContact = existingCustomer.emergency_contacts.find(c => c.is_primary) || existingCustomer.emergency_contacts[0];
       if (primaryContact) {
@@ -233,6 +238,6 @@ export const updateProfile = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Update profile error:', error);
-    return res.status(500).json({ error: 'Failed to update profile', details: error.message });
+    return res.status(500).json({ error: 'Failed to update profile' });
   }
 };

@@ -60,7 +60,12 @@ export const generateBulkQr = async (req: Request, res: Response) => {
 export const getBatchList = async (req: Request, res: Response) => {
   try {
     const batches = await prisma.qrBatch.findMany({
-      orderBy: { created_at: 'desc' }
+      orderBy: { created_at: 'asc' },
+      include: {
+        _count: {
+          select: { qr_codes: true }
+        }
+      }
     });
     return res.status(200).json({ batches });
   } catch (error: any) {
@@ -83,3 +88,4 @@ export const getBatchDetails = async (req: Request, res: Response) => {
     return res.status(500).json({ error: 'Internal server error' });
   }
 };
+

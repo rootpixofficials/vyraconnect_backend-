@@ -1,8 +1,38 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
-import jwt from 'jsonwebtoken';
+import { readAuth, signCustomerToken, verifyRegistrationToken } from '../lib/auth';
 import prisma from '../lib/prisma';
 import { QrService } from '../services/qr.service';
-import { normalizeMobile, findCustomerByMobile, formatCustomerResponse } from './auth.controller';
+import { normalizeMobile, findCustomerByMobile, formatCustomerResponse, isValidIndianMobile } from './auth.controller';
+
+/** What a public scan may reveal: the tag, the vehicle(s), and names for the call buttons. No email or address. */
+function publicQr(qr: any, status: string) {
+  const c = qr.customer;
+  return {
+    id: qr.id,
+    qr_serial: qr.qr_serial,
+    qr_token: qr.qr_token,
+    qr_url: qr.qr_url,
+    product_type: qr.product_type,
+    status,
+    activated_at: qr.activated_at,
+    expires_at: qr.expires_at,
+    customer: c ? {
+      id: c.id,
+      full_name: c.full_name,
+      mobile: c.mobile,
+      vehicles: (c.vehicles || []).filter((v: any) => v.status !== 'BLOCKED').map((v: any) => ({
+        id: v.id, vehicle_type: v.vehicle_type, registration_number: v.registration_number,
+        make: v.make, model: v.model, color: v.color, status: v.status
+      })),
+      emergency_contacts: (c.emergency_contacts || []).filter((e: any) => e.status !== 'INACTIVE').map((e: any) => ({
+        id: e.id, name: e.name, relationship: e.relationship, mobile: e.mobile,
+        is_primary: e.is_primary, priority: e.priority, status: e.status
+      }))
+    } : null
+  };
+}
+import { recordRecentScan, latestScan, redirectReviewNumber } from './exotel.controller';
 
 export const getScanDetails = async (req: Request, res: Response) => {
   try {
@@ -63,7 +93,21 @@ export const getScanDetails = async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'This QR code has expired.', status: currentStatus, qr: { status: currentStatus } });
     }
 
-    return res.status(200).json({ qr: { ...qr, status: currentStatus } });
+    if (qr.customer?.mobile) {
+      const vehiclePlate = qr.customer.vehicles?.[0]?.registration_number || 'UNKNOWN';
+      // Only set initial fallback if not actively primed by user button tap within last 3 minutes
+      if (!latestScan || (Date.now() - latestScan.timestamp > 3 * 60 * 1000)) {
+        recordRecentScan({
+          token: qr.qr_token,
+          targetNumber: redirectReviewNumber(qr.customer.mobile),
+          targetType: 'owner',
+          targetName: qr.customer.full_name || 'Vehicle Owner',
+          plateNumber: vehiclePlate
+        });
+      }
+    }
+
+    return res.status(200).json({ qr: publicQr(qr, currentStatus) });
   } catch (error) {
     console.error('Scan detail error:', error);
     return res.status(500).json({ error: 'Internal server error' });
@@ -79,6 +123,15 @@ export const registerQr = async (req: Request, res: Response) => {
       emergencyName, emergencyRelationship, emergencyMobile
     } = req.body;
 
+    // Proof of the mobile number: the registration pass from /auth/otp/verify (or a customer session).
+    const session = readAuth(req);
+    const verifiedMobile = session?.kind === 'customer'
+      ? normalizeMobile(session.mobile)
+      : verifyRegistrationToken(req.body.registration_token || req.headers['x-registration-token']);
+    if (!verifiedMobile) {
+      return res.status(401).json({ success: false, error: 'Please verify your mobile number with the OTP first.', reason: 'OTP_REQUIRED' });
+    }
+
     const qr = await prisma.qrCode.findUnique({ where: { qr_token: token } });
     if (!qr) return res.status(404).json({ success: false, error: 'Invalid QR Code' });
     
@@ -90,93 +143,111 @@ export const registerQr = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, error: `Cannot register QR code. Status is ${qr.status}` });
     }
 
-    const inputMobile = rawMobile || phone;
-    if (!inputMobile) {
-      return res.status(400).json({ success: false, error: 'Mobile number is required' });
+    // 1. Validate Customer Name (at least 3 characters)
+    const customerName = String(fullName || name || '').trim();
+    if (customerName.length < 3) {
+      return res.status(400).json({ success: false, error: 'Full name must be at least 3 letters' });
     }
 
-    const mobile = normalizeMobile(inputMobile);
-    if (!mobile || mobile.length < 10) {
-      return res.status(400).json({ success: false, error: 'Please provide a valid 10-digit mobile number' });
+    // 2. Validate Mobile Number (must be exactly 10 digits)
+    const inputMobile = String(rawMobile || phone || '').replace(/[^0-9]/g, '');
+    if (!inputMobile || inputMobile.length !== 10) {
+      return res.status(400).json({ success: false, error: 'Mobile number must be exactly 10 digits' });
+    }
+    const mobile = inputMobile;
+    if (!isValidIndianMobile(mobile)) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid 10-digit mobile number' });
+    }
+    if (mobile !== verifiedMobile) {
+      return res.status(403).json({ success: false, error: 'The mobile number does not match the verified number.' });
     }
 
-    const customerName = fullName || name || 'Customer';
+    // 3. Validate Vehicle Type (required)
+    const cleanVehicleType = String(vehicleType || '').trim();
+    if (!cleanVehicleType) {
+      return res.status(400).json({ success: false, error: 'Vehicle type is required' });
+    }
+
+    // 4. Validate Vehicle Registration Number (Strict: KL00X0000, KL00XX0000, or 24BH1245 patterns)
+    if (!registrationNumber || !String(registrationNumber).trim()) {
+      return res.status(400).json({ success: false, error: 'Vehicle registration number is required' });
+    }
+    const cleanPlate = String(registrationNumber).replace(/\s+/g, '').toUpperCase();
+    const standardPlateRegex = /^[A-Z]{2}[0-9]{2}[A-Z]{1,2}[0-9]{4}$/;
+    const bhPlateRegex = /^[0-9]{2}BH[0-9]{4}[A-Z]{0,2}$/;
+    if (!standardPlateRegex.test(cleanPlate) && !bhPlateRegex.test(cleanPlate)) {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'Invalid vehicle number format. Allowed formats: KL00X0000, KL00XX0000, or 24BH1245' 
+      });
+    }
+
+    // 5. Duplicate Check 1: Check if customer already exists using Mobile Number
+    const existingCustomerByMobile = await prisma.customer.findFirst({
+      where: { mobile }
+    });
+    if (existingCustomerByMobile) {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'This mobile number is already exist account was created please connect admin' 
+      });
+    }
+
+    // 6. Duplicate Check 2: Check if vehicle already exists using Vehicle Registration Number
+    const existingVehicleByPlate = await prisma.vehicle.findUnique({
+      where: { registration_number: cleanPlate }
+    });
+    if (existingVehicleByPlate) {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'Vehicle is already registered, please contact admin' 
+      });
+    }
 
     return await prisma.$transaction(async (tx) => {
-      // 1. Create or Find Customer by Mobile (normalized)
-      let customer = await findCustomerByMobile(inputMobile, true);
-      if (!customer) {
-        const customer_code = `CUST-${Math.floor(100000 + Math.random() * 900000)}`;
-        customer = await tx.customer.create({
-          data: {
-            customer_code,
-            full_name: customerName,
-            mobile,
-            email: email || null,
-            address: address || null,
-            city: city || null,
-            state: state || null,
-            pincode: pincode || null,
-            otp_verified: true,
-            status: 'ACTIVE'
-          },
-          include: {
-            vehicles: true,
-            emergency_contacts: true,
-            qr_codes: true
-          }
-        });
-      } else {
-        // Update existing customer info if provided
-        await tx.customer.update({
-          where: { id: customer.id },
-          data: {
-            full_name: customerName || customer.full_name,
-            otp_verified: true,
-            ...(email && !customer.email ? { email } : {}),
-            ...(address && !customer.address ? { address } : {}),
-            ...(city && !customer.city ? { city } : {}),
-            ...(state && !customer.state ? { state } : {}),
-            ...(pincode && !customer.pincode ? { pincode } : {})
-          }
-        });
-      }
-
-      // 2. Find or Create Vehicle
-      if (registrationNumber && String(registrationNumber).trim()) {
-        const cleanPlate = String(registrationNumber).trim().toUpperCase();
-        let vehicle = await tx.vehicle.findUnique({ where: { registration_number: cleanPlate } });
-        if (!vehicle) {
-          vehicle = await tx.vehicle.create({
-            data: {
-              customer_id: customer.id,
-              vehicle_type: vehicleType || 'Four Wheeler',
-              registration_number: cleanPlate,
-              make: make || null,
-              model: model || null,
-              color: color || null,
-              status: 'ACTIVE'
-            }
-          });
-        } else if (vehicle.customer_id !== customer.id) {
-          await tx.vehicle.update({
-            where: { id: vehicle.id },
-            data: { customer_id: customer.id }
-          });
+      // 1. Create New Customer
+      const customer_code = `CUST-${crypto.randomInt(100000, 1000000)}`;
+      const customer = await tx.customer.create({
+        data: {
+          customer_code,
+          full_name: customerName.slice(0, 100),
+          mobile,
+          email: email && String(email).trim() ? String(email).trim() : null,
+          address: address || null,
+          city: city || null,
+          state: state || null,
+          pincode: pincode || null,
+          otp_verified: true,
+          status: 'ACTIVE'
+        },
+        include: {
+          vehicles: true,
+          emergency_contacts: true,
+          qr_codes: true
         }
-      }
+      });
+
+      // 2. Create Vehicle
+      await tx.vehicle.create({
+        data: {
+          customer_id: customer.id,
+          vehicle_type: cleanVehicleType,
+          registration_number: cleanPlate,
+          make: make || null,
+          model: model || null,
+          color: color || null,
+          status: 'ACTIVE'
+        }
+      });
 
       // 3. Create Emergency Contact if provided
       if (emergencyName && emergencyMobile) {
-        const cleanEmerMobile = normalizeMobile(emergencyMobile);
-        const existingContact = await tx.emergencyContact.findFirst({
-          where: { customer_id: customer.id, mobile: cleanEmerMobile }
-        });
-        if (!existingContact) {
+        const cleanEmerMobile = normalizeMobile(String(emergencyMobile));
+        if (isValidIndianMobile(cleanEmerMobile) && cleanEmerMobile !== mobile) {
           await tx.emergencyContact.create({
             data: {
               customer_id: customer.id,
-              name: emergencyName,
+              name: String(emergencyName).trim(),
               relationship: emergencyRelationship || 'Relative',
               mobile: cleanEmerMobile,
               is_primary: true
@@ -213,17 +284,16 @@ export const registerQr = async (req: Request, res: Response) => {
       });
 
       // Generate JWT Session Token
-      const jwtSecret = process.env.JWT_SECRET || 'vyra_super_secure_jwt_token_2026';
-      const tokenStr = jwt.sign(
-        {
-          id: customer.id,
-          customer_code: customer.customer_code,
-          mobile: customer.mobile,
-          role: 'CUSTOMER'
-        },
-        jwtSecret,
-        { expiresIn: '30d' }
-      );
+      const tokenStr = signCustomerToken(customer);
+
+      // Automatically prime the latest scan memory for immediate masked calling
+      recordRecentScan({
+        token: qr.qr_token,
+        targetNumber: customer.mobile,
+        targetType: 'owner',
+        targetName: customer.full_name,
+        plateNumber: cleanPlate
+      });
 
       const formatted = formatCustomerResponse(customer);
 
@@ -239,6 +309,7 @@ export const registerQr = async (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Registration error:', error);
-    return res.status(500).json({ success: false, error: 'Internal server error', details: error.message });
+    return res.status(500).json({ success: false, error: 'Internal server error' });
   }
 };
+
